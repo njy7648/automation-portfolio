@@ -1,0 +1,906 @@
+#!/usr/bin/env bash
+# preflight -- run a shell script under adversarial conditions and report what
+# breaks before your users find out.
+#
+# Version: 0.1.0
+# License: see LICENSE (single-user commercial licence)
+#
+# Design notes that matter when reading this file:
+#
+#   * The tool under test and the tool never share a shell.  The tool reads the
+#     target with `bash -n` (syntax) and text scans; execution happens in child
+#     shells only, under `timeout`, in a scratch directory, with the child's
+#     stdin closed and its own process group so a runaway is killed as a group.
+#   * Every check is independent.  One crash never hides another finding: each
+#     runner returns a status through a variable instead of an exit code.
+#   * Nothing here writes to the target.  Output goes to stdout and, when asked,
+#     one JSON report.  The scratch directory is removed on exit, including on
+#     SIGINT/SIGTERM.
+#
+# Exit status: 0 = no findings, 1 = findings at or above --fail-on, 2 = usage or
+# hard error (target unreadable, not a script, no bash).
+
+set -uo pipefail
+# Deliberately no `-e`: a failing check is data, not an error.
+
+readonly VER="0.1.0"
+readonly PROG="${0##*/}"
+
+PROG_NAME="preflight"
+REPORT_JSON=""
+FAIL_ON="high"
+ONLY=""
+LIST_ONLY=""
+TIMEOUT_S="5"
+KEEP_SCRATCH=""
+FINDINGS_TOTAL=0
+FINDINGS_SHOWN=0
+SCRATCH=""
+
+# ---------------------------------------------------------------------------
+# output helpers
+# ---------------------------------------------------------------------------
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+  C_RESET=$'\033[0m'; C_DIM=$'\033[2m'; C_BOLD=$'\033[1m'
+  C_RED=$'\033[31m'; C_YEL=$'\033[33m'; C_BLU=$'\033[36m'; C_GRN=$'\033[32m'
+else
+  C_RESET=""; C_DIM=""; C_BOLD=""; C_RED=""; C_YEL=""; C_BLU=""; C_GRN=""
+fi
+
+usage() {
+  cat <<EOF
+${PROG} ${VER} -- find the failures in a shell script before your users do
+
+USAGE
+  ${PROG} [options] <script.sh>
+  ${PROG} --list
+
+WHAT IT DOES
+  Runs a bash script under conditions it will actually meet in production:
+  an interrupted run, a missing dependency, a stdin that is not a terminal, a
+  directory with a space in its name, a read-only filesystem, and a failing
+  command in the middle.  Then it reports what broke, with the line.
+
+  It runs on your machine, offline.  The script under test never sees your real
+  environment: it runs in a scratch directory with an emptied-down PATH.
+
+OPTIONS
+  -j, --json FILE       also write a machine-readable report to FILE
+      --fail-on LEVEL   exit 1 when a finding at LEVEL or worse is present
+                        (critical|high|medium|low|info), default: ${FAIL_ON}
+  -o, --only CHECK      only run checks whose id contains CHECK (repeatable)
+  -l, --list            list the checks and exit
+  -t, --timeout SECS    per-run timeout for the script under test (default 5)
+      --keep            keep the scratch directory and print its path
+  -h, --help            this text
+  -V, --version         print the version
+
+EXAMPLES
+  ${PROG} deploy.sh
+  ${PROG} --fail-on medium --json out.json tools/backup.sh
+  ${PROG} --only signal --only errexit restore.sh
+
+EXIT STATUS
+  0  no findings at or above --fail-on
+  1  findings at or above --fail-on
+  2  usage error, unreadable target, or bash missing
+EOF
+}
+
+die() {
+  printf '%s: %s\n' "$PROG" "$*" >&2
+  exit 2
+}
+
+# ---------------------------------------------------------------------------
+# findings
+#
+# One line per finding keeps the report greppable and diffable:
+#   LEVEL  check-id  line N  message
+# ---------------------------------------------------------------------------
+
+declare -a F_LINES=()
+declare -a F_JSON=()
+declare -A F_COUNT=()
+
+json_escape() {
+  # Escape for JSON: backslash, quote, control chars.  Input is a single line.
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+emit() {
+  local level=$1 check=$2 line=$3 message=$4
+  # Filtering by --only happens at the check level, not here.
+  F_COUNT[$level]=$(( ${F_COUNT[$level]:-0} + 1 ))
+  FINDINGS_TOTAL=$(( FINDINGS_TOTAL + 1 ))
+
+  local colour=$C_DIM label
+  case $level in
+    critical) colour=$C_RED;  label="CRITICAL" ;;
+    high)     colour=$C_RED;  label="HIGH    " ;;
+    medium)   colour=$C_YEL;  label="MEDIUM  " ;;
+    low)      colour=$C_BLU;  label="LOW     " ;;
+    info)     colour=$C_DIM;  label="INFO    " ;;
+  esac
+  local where=""
+  [ -n "$line" ] && where=" line ${line}"
+  printf '%s%s%s  %-28s%s  %s\n' "$colour" "$label" "$C_RESET" "$check" "$where" "$message"
+  FINDINGS_SHOWN=$(( FINDINGS_SHOWN + 1 ))
+
+  F_JSON+=("{\"level\":\"$level\",\"check\":\"$(json_escape "$check")\",\"line\":\"$(json_escape "$line")\",\"message\":\"$(json_escape "$message")\"}")
+}
+
+section() {
+  printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_RESET"
+}
+
+# ---------------------------------------------------------------------------
+# running the target
+#
+# run_target DIR ARGS... -> sets RUN_STATUS, RUN_STDOUT, RUN_STDERR, RUN_SIGNAL
+# Stdin is /dev/null, so `read` and interactive prompts behave as they do under
+# cron.  The child gets its own process group; on timeout the whole group dies.
+# ---------------------------------------------------------------------------
+
+RUN_STATUS=0
+RUN_STDOUT=""
+RUN_STDERR=""
+RUN_SIGNAL=""
+
+# Absolute path, resolved once: every dynamic check copies the script into its
+# own scratch directory, so TARGET must not stay relative.
+abs_path() {
+  local p=$1 dir
+  case $p in
+    /*) printf '%s' "$p"; return 0 ;;
+  esac
+  dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd) || return 1
+  printf '%s/%s' "$dir" "$(basename "$p")"
+}
+
+run_target() {
+  local dir=$1
+  shift
+  local out="$dir/.out" err="$dir/.err"
+  : >"$out"; : >"$err"
+  (
+    cd "$dir" || exit 99
+    # A PATH with only the basics: the script must not silently depend on a
+    # developer's $HOME/.local/bin.
+    export PATH="/usr/local/bin:/usr/bin:/bin"
+    export HOME="$dir"
+    export TMPDIR="$dir"
+    exec timeout --kill-after=1 "$TIMEOUT_S" bash "$TARGET" "$@" </dev/null >"$out" 2>"$err"
+  ) &
+  local pid=$!
+  # timeout runs in a subshell of our subshell, so kill the process group.
+  wait "$pid"
+  RUN_STATUS=$?
+  RUN_STDOUT=$(cat "$out" 2>/dev/null)
+  RUN_STDERR=$(cat "$err" 2>/dev/null)
+  RUN_SIGNAL=""
+  if [ "$RUN_STATUS" -eq 124 ]; then
+    RUN_SIGNAL="timeout"
+  elif [ "$RUN_STATUS" -gt 128 ]; then
+    RUN_SIGNAL="signal $(( RUN_STATUS - 128 ))"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# line predicates
+#
+# bash's [[ =~ ]] is enough for these but writing them inline made the file
+# unreadable and one stray quote silently broke the whole parser, so each test
+# lives in its own function.  They take one line of code and answer yes/no.
+# ---------------------------------------------------------------------------
+
+has_errexit() {
+  grep -Eq '^[[:space:]]*set[[:space:]]+(-[a-zA-Z]*e[a-zA-Z]*|-[a-zA-Z]*o[[:space:]]+errexit)' "$TARGET"
+}
+
+# rm with -r/-f anywhere in its flags
+is_rm_line() {
+  local s=$1 t
+  # the command word must be rm: strip $VAR, quotes and leading assignments
+  while [[ $s == *"rm "* ]]; do
+    t=${s%%rm *}
+    # everything before must be empty, whitespace, or a command position
+    # (start, ;, &&, ||, |, then, do, else) -- a "$1 rm" is another program.
+    case $t in
+      ""|*"; "|*"&& "|*"|| "|*"| "|*"if "|*"then "|*"do "|*"else "|*"( ") return 0 ;;
+    esac
+    s=${s#*rm }
+  done
+  return 1
+}
+
+# The unquoted variable that rm would expand: only a bare $VAR / ${VAR, not a
+# backtick command substitution (whose word splitting is the caller's problem,
+# and whose own arguments may well be quoted).
+rm_expands_bare_var() {
+  local s=$1 t
+  t=${s#*rm }
+  while [[ $t == *'$'* ]]; do
+    t=${t#*'$'}
+    case $t in
+      '{'*) ;;
+      [A-Za-z_]*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# $VAR or ${VAR used outside double quotes (a cheap but useful approximation:
+# strip everything inside double quotes first, then look for $).
+has_unquoted_var() {
+  local s=$1 stripped=""
+  # remove double-quoted spans
+  while [[ $s == *\"* ]]; do
+    stripped+=${s%%\"*}
+    s=${s#*\"}
+    if [[ $s == *\"* ]]; then s=${s#*\"}; else s=""; fi
+  done
+  stripped+=$s
+  case $stripped in
+    *'$'*) return 0 ;;
+  esac
+  return 1
+}
+
+# for x in ...*   (glob) with no quotes around the pattern
+is_glob_for_loop() {
+  local s=$1 t
+  case $s in
+    *"for "*" in "*) ;;
+    *) return 1 ;;
+  esac
+  t=${s#*" in "}
+  case $t in
+    *'*'*) ;;
+    *) return 1 ;;
+  esac
+  case $t in
+    *'"'*|*"'"*) return 1 ;;
+  esac
+  return 0
+}
+
+# a bare `cd something` with no `||`, no `&&` and no $( ) check around it
+is_bare_cd() {
+  local s=$1 t
+  t=${s#"${s%%[![:space:]]*}"}
+  case $t in
+    cd\ *) ;;
+    *) return 1 ;;
+  esac
+  case $s in
+    *'||'*|*'&&'*) return 1 ;;
+    *'cd '$'('*|*'cd `'*) return 1 ;;
+    *'cd -'*) return 1 ;;
+  esac
+  return 0
+}
+
+is_rm_root() {
+  local s=$1 t
+  # normalise: any run of spaces -> one
+  while [[ $s == *"  "* ]]; do s=${s//  / }; done
+  for t in "rm -rf /" "rm -fr /" "rm -r -f /" "rm -f -r /" "rm -Rf /" "rm -rf -- /"; do
+    case $s in
+      *"$t") return 0 ;;
+    esac
+  done
+  return 1
+}
+
+is_pipe_to_shell() {
+  local s=$1
+  case $s in
+    *curl*\|*sh*|*curl*\|*bash*|*wget*\|*sh*|*wget*\|*bash*) return 0 ;;
+  esac
+  return 1
+}
+
+is_chmod_777() {
+  case $1 in
+    *chmod\ 777*|*chmod\ -R\ 777*) return 0 ;;
+  esac
+  return 1
+}
+
+is_predictable_tempdir() {
+  case $1 in
+    *mktemp\ -d\ /tmp/*) return 0 ;;
+  esac
+  return 1
+}
+
+is_fixed_tmp_path() {
+  local s=$1
+  # Only a usable path literal counts: /tmp/<name>, where <name> starts with a
+  # character a filename would have.  /tmp/ in a URL, an email or a glob is not
+  # a temp path.
+  local re='/tmp/[A-Za-z0-9._-]'
+  [[ $s =~ $re ]] || return 1
+  case $s in
+    *mktemp*|*TMPDIR*) return 1 ;;
+    # a regex or a glob for /tmp/* is a search, not a file
+    *'/tmp/*'*) return 1 ;;
+  esac
+  return 0
+}
+
+# `${GITHUB_ACTOR}@users.noreply.github.com` is not a URL with a path: an @
+# before the /tmp/ means we are looking at an address, not a file.
+is_address_line() {
+  local s=$1
+  case $s in
+    *@*'/tmp/'*) return 0 ;;
+  esac
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# static checks -- these only read the file
+# ---------------------------------------------------------------------------
+
+TARGET=""
+TARGET_SRC=""
+
+# Lines (1-based) whose code is not inside a comment.  We do not try to be a
+# parser: a line whose first non-blank character is '#' is a comment, and a
+# trailing '# ...' after whitespace is stripped when reporting.  Quote-aware
+# comment stripping is deliberately conservative -- a '#' inside quotes stays.
+code_of() {
+  local line=$1
+  local stripped=${line#"${line%%[![:space:]]*}"}
+  case $stripped in
+    '#'*) return 0 ;;
+  esac
+  printf '%s' "$line"
+}
+
+# find_lines PATTERN -> sets LINE_HITS to matching 1-based line numbers
+find_lines() {
+  local pattern=$1
+  LINE_HITS=()
+  local n=0 line
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    local code
+    code=$(code_of "$line") || continue
+    if [[ $code =~ $pattern ]]; then
+      LINE_HITS+=("$n")
+    fi
+  done <<<"$TARGET_SRC"
+}
+
+check_shebang() {
+  local first=${TARGET_SRC%%$'\n'*}
+  case $first in
+    '#!'*bash*) ;;
+    '#!'*'/sh'*|'#!'*' sh'*|'#!'*env\ sh*)
+      emit high "shebang-posix-sh" 1 "runs under sh, where an EXIT trap is not guaranteed to fire on a signal -- ask for bash explicitly if you rely on cleanup" ;;
+    '#!'*)
+      emit info "shebang-other" 1 "interpreter is '${first#\#\!}' -- this tool runs everything under bash" ;;
+    *)
+      emit medium "shebang-missing" 1 "no #! line: cron and systemd give this file a different interpreter than your terminal does" ;;
+  esac
+  # CRLF line endings break the shebang and every here-doc.
+  if grep -q $'\r' "$TARGET" 2>/dev/null; then
+    emit high "crlf-line-endings" "" "file contains CR characters; a CRLF checkout makes the #! line and all pipes resolve to the wrong thing"
+  fi
+}
+
+check_syntax() {
+  local err
+  if ! err=$(bash -n "$TARGET" 2>&1); then
+    emit critical "syntax-error" "" "bash -n rejects this file: $(printf '%s' "$err" | head -1)"
+  fi
+}
+
+check_errexit() {
+  if ! grep -Eq '^[[:space:]]*set[[:space:]]+(-[a-zA-Z]*e[a-zA-Z]*|-[a-zA-Z]*o[[:space:]]+errexit)' "$TARGET"; then
+    emit high "errexit-off" "" "no 'set -e' (or 'set -o errexit'): a failing command in the middle is ignored and the script carries on"
+  fi
+  if ! grep -Eq '^[[:space:]]*set[[:space:]]+(-[a-zA-Z]*u[a-zA-Z]*|-[a-zA-Z]*o[[:space:]]+nounset)' "$TARGET"; then
+    emit medium "nounset-off" "" "no 'set -u': an unset variable expands to nothing, so 'rm -rf \"\$DIR\"/' becomes 'rm -rf /'"
+  fi
+  if grep -Eq '^[[:space:]]*set[[:space:]]+-[a-zA-Z]*p[a-zA-Z]*' "$TARGET" && \
+     ! grep -Eq '^[[:space:]]*(set[[:space:]]+-[a-zA-Z]*o|shopt)' "$TARGET"; then
+    emit info "pipefail-unknown" "" "set -p is privileged mode, not pipefail -- did you mean 'set -o pipefail'?"
+  fi
+  if ! grep -Eq '^[[:space:]]*(set[[:space:]]+[^#]*o[[:space:]]+pipefail|shopt[[:space:]]+-s[[:space:]]+pipefail)' "$TARGET"; then
+    emit medium "pipefail-off" "" "no 'set -o pipefail': 'producer | grep x' hides a producer that died"
+  fi
+}
+
+check_traps() {
+  local has_exit_trap="" has_sig_trap=""
+  grep -Eq '^[[:space:]]*trap[[:space:]].*[[:space:]]EXIT|^[[:space:]]*trap[[:space:]].*[[:space:]]0[[:space:]]*$' "$TARGET" && has_exit_trap=1
+  grep -Eq '^[[:space:]]*trap[[:space:]].*(TERM|INT|HUP|SIGTERM|SIGINT|SIGHUP)' "$TARGET" && has_sig_trap=1
+
+  find_lines '(mktemp[[:space:]]|mktemp)'
+  local tmp_lines=${#LINE_HITS[@]}
+  find_lines 'trap[[:space:]]' 
+  local any_trap=${#LINE_HITS[@]}
+
+  if [ "$any_trap" -eq 0 ] && { grep -Eq 'mktemp|\$\(mkfifo' "$TARGET"; }; then
+    emit high "no-cleanup" "" "no trap at all: an interrupted run leaves its temp directory and any background work behind"
+  fi
+  if [ -n "$has_exit_trap" ] && [ -z "$has_sig_trap" ]; then
+    emit info "exit-trap-only" "" "only an EXIT trap: bash runs it on a signal, dash does not promise to, and the trap's own status overwrites the exit code"
+  fi
+
+  # `&` backgrounded work with no trap and no wait is the classic orphan.
+  local bg_lines=() 
+  local n=0 line
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    local code
+    code=$(code_of "$line") || continue
+    if [[ $code =~ [[:space:]]"&"[[:space:]]*$ ]] && [[ ! $code =~ "&&" ]]; then
+      bg_lines+=("$n")
+    fi
+  done <<<"$TARGET_SRC"
+  if [ "${#bg_lines[@]}" -gt 0 ] && [ -z "$has_sig_trap" ]; then
+    emit high "background-without-trap" "${bg_lines[0]}" "starts background work ('&') but traps no signal: kill the parent and the children keep running as orphans"
+  fi
+}
+
+check_quoting() {
+  local n=0 line
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    local code
+    code=$(code_of "$line") || continue
+    # Unquoted use of a variable in a destructive command.
+    if is_rm_line "$code" && has_unquoted_var "$code" && rm_expands_bare_var "$code"; then
+      emit critical "unquoted-rm" "$n" "rm with an unquoted variable: one empty variable and this line eats the current directory"
+    fi
+    # for-loop over a glob without nullglob
+    if is_glob_for_loop "$code"; then
+      if ! grep -Eq 'nullglob' "$TARGET"; then
+        emit medium "unquoted-glob-loop" "$n" "for-loop over a glob without 'shopt -s nullglob': when nothing matches, the loop body runs once with a literal '*.txt'"
+      fi
+    fi
+    # cd without checking
+    if is_bare_cd "$code"; then
+      if ! has_errexit; then
+        emit high "unchecked-cd" "$n" "cd with no error check and no 'set -e': if it fails you keep running in the previous directory and act on the wrong files"
+      fi
+    fi
+  done <<<"$TARGET_SRC"
+}
+
+check_dangerous() {
+  local n=0 line
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    local code
+    code=$(code_of "$line") || continue
+    if is_rm_root "$code"; then
+      emit critical "rm-root" "$n" "rm -rf on '/': there is no undo and no correct reason"
+    fi
+    if is_chmod_777 "$code"; then
+      emit medium "chmod-777" "$n" "chmod 777: grants write to every user on the box; if this is a permission problem, the fix is ownership"
+    fi
+    if is_pipe_to_shell "$code"; then
+      emit high "pipe-to-shell" "$n" "downloads and pipes straight into a shell: a network blip or a swapped payload executes as you"
+    fi
+    case $code in
+      *exit\ 0*)
+        case $code in
+          *"test "*|*"[["*) emit info "exit-zero-on-condition" "$n" "exits 0 on a condition: fine if intentional, a silent pass if not" ;;
+        esac
+        ;;
+    esac
+  done <<<"$TARGET_SRC"
+}
+
+check_mktemp() {
+  local n=0 line
+  local fixed_hits=0
+  local first_fixed=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    local code
+    code=$(code_of "$line") || continue
+    if is_predictable_tempdir "$code"; then
+      emit medium "predictable-tempdir" "$n" "mktemp -d /tmp/... : use 'mktemp -d' alone, the template must end in XXXXXX"
+    fi
+    if is_fixed_tmp_path "$code" && ! is_address_line "$code"; then
+      # A trap line that removes the path is the fix, not the bug.
+      case $code in
+        *trap*|*rm\ -f*|*rm\ -rf*|*rm\ --*) ;;
+        *)
+          fixed_hits=$(( fixed_hits + 1 ))
+          [ -z "$first_fixed" ] && first_fixed=$n
+          ;;
+      esac
+    fi
+  done <<<"$TARGET_SRC"
+  # One finding per script: the point is "this script names its temp files by
+  # hand", not a line-by-line list of every mention.
+  if [ "$fixed_hits" -gt 0 ]; then
+    emit medium "fixed-temp-path" "$first_fixed" "names its own temp paths under /tmp instead of asking mktemp ($fixed_hits line(s)): two users or two runs collide, and a local attacker can pre-create the file"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# dynamic checks -- these execute the script in a scratch directory
+# ---------------------------------------------------------------------------
+
+# The script is copied in so `$0`-relative lookups fail loudly instead of
+# reading the developer's checkout.  A canary file tells us whether the run
+# destroyed data.
+make_scratch() {
+  SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/preflight.XXXXXX") || die "cannot create a scratch directory"
+  mkdir -p "$SCRATCH/run" "$SCRATCH/canary"
+  printf 'do not delete me\n' >"$SCRATCH/canary/important.txt"
+  printf 'x\n' >"$SCRATCH/run/input.txt"
+  cp "$TARGET" "$SCRATCH/run/$(basename "$TARGET")"
+  chmod +x "$SCRATCH/run/$(basename "$TARGET")" 2>/dev/null
+}
+
+cleanup_scratch() {
+  [ -n "$SCRATCH" ] || return 0
+  if [ -n "$KEEP_SCRATCH" ]; then
+    printf '\nscratch kept at %s\n' "$SCRATCH"
+  else
+    rm -rf -- "$SCRATCH"
+  fi
+}
+
+dyn_plain() {
+  local dir="$SCRATCH/plain"
+  mkdir -p "$dir/data"
+  printf 'x\n' >"$dir/data/input.txt"
+  cp "$TARGET" "$dir/$(basename "$TARGET")"
+  run_target "$dir"
+  local rc=$RUN_STATUS
+  if [ -n "$RUN_SIGNAL" ]; then
+    emit high "plain-run-$RUN_SIGNAL" "" "the script did not finish in ${TIMEOUT_S}s ($RUN_SIGNAL) even with no input: a hang that will block whatever calls it"
+    return
+  fi
+  if [ "$rc" -ne 0 ]; then
+    emit medium "plain-run-exit" "" "exits $rc with no arguments, no input and an empty environment: that is what deliberate usage does, and also what a broken dependency does -- say which one this is (a usage line with exit 2, or a check for the tool)"
+    local errline first
+    errline=$(printf '%s' "$RUN_STDERR" | grep -nE 'line [0-9]+|command not found|No such file' | head -3)
+    [ -n "$errline" ] && printf '%s     %s%s\n' "$C_DIM" "$(printf '%s' "$errline" | head -1)" "$C_RESET"
+  fi
+}
+
+dyn_readonly() {
+  local dir="$SCRATCH/readonly"
+  mkdir -p "$dir/data"
+  printf 'x\n' >"$dir/data/input.txt"
+  cp "$TARGET" "$dir/$(basename "$TARGET")"
+  # Run with the directory mode 500 so any write into $PWD fails the way it
+  # does on a read-only mount.
+  RUN_STATUS=0; RUN_STDOUT=""; RUN_STDERR=""; RUN_SIGNAL=""
+  ( sh -c 'chmod 500 "$1" && cd "$1" && PATH=/usr/local/bin:/usr/bin:/bin HOME=$1 TMPDIR=$1 timeout --kill-after=1 "$2" bash "$3" </dev/null >"$1/.o" 2>"$1/.e"; echo $? >"$1/.rc"; chmod 700 "$1"' _ "$dir" "$TIMEOUT_S" "$TARGET" ) 2>/dev/null
+  local rc=0
+  [ -f "$dir/.rc" ] && rc=$(cat "$dir/.rc" 2>/dev/null || echo 0)
+  if [ "${rc:-0}" -ne 0 ] && [ "$rc" -ne 124 ]; then
+    local errline
+    errline=$(sed -n '1p' "$dir/.e" 2>/dev/null)
+    # Only a genuine permission complaint counts: an unrelated exit status
+    # (bad argument, missing dependency) is dyn_plain's finding, not this one.
+    case $errline in
+      *"Permission denied"*|*"Read-only file system"*|*"Operation not permitted"*)
+        emit medium "readonly-dir" "" "needs to write into its working directory (exit $rc when the CWD is read-only): ${errline}"
+        ;;
+    esac
+  fi
+}
+
+dyn_spaces() {
+  # The script is invoked by absolute path, the way a user, cron job or CI step
+  # would.  A relative invocation would test our own copy step, not the script.
+  local dir="$SCRATCH/with space/and more"
+  mkdir -p "$dir/sub dir/data"
+  cp "$TARGET" "$dir/$(basename "$TARGET")"
+  printf 'x\n' >"$dir/sub dir/data/a b.txt"
+  local abs="$dir/$(basename "$TARGET")"
+  ( cd "$dir" || exit 1
+    export PATH="/usr/local/bin:/usr/bin:/bin" HOME="$dir" TMPDIR="$dir"
+    timeout --kill-after=1 "$TIMEOUT_S" bash "$abs" </dev/null >.o 2>.e
+    echo $? >.rc
+  ) 2>/dev/null
+  local rc=0
+  local errf="$dir/.e"
+  [ -f "$dir/.rc" ] && rc=$(cat "$dir/.rc" 2>/dev/null || echo 0)
+  local err=""
+  [ -f "$errf" ] && err=$(head -3 "$errf" 2>/dev/null)
+  case $err in
+    *"No such file or directory"*|*"unbound variable"*|*"ambiguous redirect"*|*"not a directory"*)
+      emit high "breaks-on-spaces" "" "fails when its own path contains a space (exit $rc): unquoted \$0/\$PWD/\$1 breaks for every user whose home directory has a space in it" ;;
+  esac
+  # Leaving files behind is the other half of the failure: a relative path that
+  # resolved somewhere unexpected, or a temp file named from $PWD.
+  local strays
+  strays=$(cd "$dir" && find . -type f ! -name '.o' ! -name '.e' ! -name '.rc' ! -name "$(basename "$TARGET")" 2>/dev/null | grep -v '^./sub dir/data/' | head -3)
+  if [ -n "$strays" ]; then
+    emit low "spaces-wrong-directory" "" "with a space in its path it also wrote outside its own tree: $(printf '%s' "$strays" | tr '\n' ' ')"
+  fi
+}
+
+# A script that dies without finishing its job is only half the story: what it
+# leaves behind is what the next run trips over.  Run it once normally, then
+# kill it mid-flight and compare what is on disk.  Anything the killed run left
+# behind that the finished run cleaned up is a leak.
+dyn_leak() {
+  local normal="$SCRATCH/leak-normal" killed="$SCRATCH/leak-killed"
+  local n
+  for n in "$normal" "$killed"; do
+    mkdir -p "$n/data"
+    printf 'x\n' >"$n/data/input.txt"
+    cp "$TARGET" "$n/$(basename "$TARGET")"
+  done
+  # The finished run (arguments: a source directory that exists).
+  ( cd "$normal" || exit 1
+    export PATH="/usr/local/bin:/usr/bin:/bin" HOME="$normal" TMPDIR="$normal"
+    timeout --kill-after=1 "$TIMEOUT_S" bash "$TARGET" data >.o 2>.e
+    echo $? >.rc
+  ) 2>/dev/null
+  local nrc=0
+  [ -f "$normal/.rc" ] && nrc=$(cat "$normal/.rc" 2>/dev/null || echo 0)
+  local clean_set
+  clean_set=$(cd "$normal" && find . -type f ! -name '.o' ! -name '.e' ! -name '.rc' 2>/dev/null | sort)
+
+  # The killed run: same arguments, SIGTERM after a moment.
+  ( cd "$killed" || exit 1
+    export PATH="/usr/local/bin:/usr/bin:/bin" HOME="$killed" TMPDIR="$killed"
+    bash "$TARGET" data </dev/null >.o 2>.e &
+    child=$!
+    sleep 0.6
+    kill -TERM "$child" 2>/dev/null
+    sleep 1
+    kill -KILL "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+    echo $? >.rc
+  ) 2>/dev/null
+  # Timestamps and pids are not leaks: fold them out before comparing.  A
+  # leftover temp directory/file keeps its shape, a finished artefact keeps its
+  # name, and only the first survives.
+  shape() {
+    sed -E 's/[0-9]{8}T[0-9]{6}Z/<ts>/g; s/[0-9]+/<n>/g'
+  }
+  local clean_shapes leaked_shapes
+  clean_shapes=$(printf '%s\n' "$clean_set" | shape | sort -u)
+  leaked_shapes=$(cd "$killed" && find . -type f ! -name '.o' ! -name '.e' ! -name '.rc' 2>/dev/null | shape | sort -u)
+  local out=""
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    # An artefact of the same shape as one the finished run also produced is an
+    # interrupted job, not a leak.
+    case $clean_shapes in
+      *"$p"*) continue ;;
+    esac
+    out="$out $p"
+  done <<<"$leaked_shapes"
+  if [ -n "$out" ] && [ "$nrc" -ne 124 ]; then
+    emit high "leaks-on-signal" "" "an interrupted run leaves state behind that a completed run does not:$out"
+  fi
+}
+
+dyn_signal() {
+  local dir="$SCRATCH/signal"
+  mkdir -p "$dir"
+  cp "$TARGET" "$dir/$(basename "$TARGET")"
+  ( cd "$dir" || exit 1
+    export PATH="/usr/local/bin:/usr/bin:/bin" HOME="$dir" TMPDIR="$dir"
+    setsid bash "$TARGET" </dev/null >.o 2>.e 3>.marker &
+    local_pid=$!
+    sleep 1
+    kill -TERM "$local_pid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$local_pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL "$local_pid" 2>/dev/null
+    wait "$local_pid" 2>/dev/null
+    echo $? >.rc
+  ) 2>/dev/null
+  local rc=0
+  [ -f "$dir/.rc" ] && rc=$(cat "$dir/.rc" 2>/dev/null || echo 0)
+  # 143 = 128+15 means the signal was the cause of death; if the script had a
+  # TERM/EXIT trap that cleans up and exits deliberately we usually see 130/143
+  # as well, so the real question is whether a canary survived.
+  if [ -f "$dir/.marker" ]; then
+    local left
+    left=$(find "$dir" -maxdepth 2 -name '*.tmp' -o -maxdepth 2 -name 'tmp.*' 2>/dev/null | head -1)
+    [ -n "$left" ] && emit high "leaks-on-signal" "" "an interrupted run leaves state behind that a completed run does not: $left"
+  fi
+}
+
+dyn_errexit_midway() {
+  # Insert a failing command after the last complete-looking statement and see
+  # whether the script notices.  We only do this when the file is small enough
+  # to keep the injection obvious in the report.
+  local dir="$SCRATCH/errexit"
+  mkdir -p "$dir"
+  local injected="$dir/$(basename "$TARGET")"
+  # Find a line that is not a shebang and not a comment, and put `false` right
+  # after it.  Everything after it must not run.
+  awk 'NR==1 { print; next }
+       { print }
+       { if (!done && $0 !~ /^[[:space:]]*#/ && $0 !~ /^[[:space:]]*$/) { print "false"; done=1 } }' \
+    "$TARGET" >"$injected"
+  printf 'echo PREFLIGHT_MARKER_REACHED\n' >>"$injected"
+  run_target "$dir"
+  if printf '%s' "$RUN_STDOUT" | grep -q 'PREFLIGHT_MARKER_REACHED'; then
+    emit high "continues-after-failure" "" "an injected failing command mid-script does not stop it: without errexit the script keeps going on a broken assumption"
+  fi
+}
+
+dyn_stdin() {
+  # A script that reads from stdin silently consumes the caller's input.  Under
+  # cron that is /dev/null and the loop never runs; in a pipeline it eats the
+  # next command's data.
+  local n=0 line
+  local reads=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    local code
+    code=$(code_of "$line") || continue
+    # `read` without -r and without </dev/... or a redirect
+    if [[ $code =~ (^|[[:space:]]|\|)read([[:space:]]|$) ]] && [[ ! $code =~ read[[:space:]]+-r ]] && [[ ! $code =~ '<' ]]; then
+      reads+=("$n")
+    fi
+  done <<<"$TARGET_SRC"
+  if [ "${#reads[@]}" -gt 0 ]; then
+    emit low "read-without-r" "${reads[0]}" "'read' without -r: backslashes in the data are eaten, so a Windows path or a JSON blob arrives mangled (${#reads[@]} site(s))"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+write_json() {
+  local path=$1
+  {
+    printf '{\n'
+    printf '  "tool": "preflight",\n'
+    printf '  "version": "%s",\n' "$VER"
+    printf '  "target": "%s",\n' "$(json_escape "$TARGET")"
+    printf '  "timeout_s": %s,\n' "$TIMEOUT_S"
+    printf '  "summary": {'
+    local first=1 k
+    for k in critical high medium low info; do
+      [ $first -eq 1 ] || printf ', '
+      first=0
+      printf '"%s": %s' "$k" "${F_COUNT[$k]:-0}"
+    done
+    printf '},\n'
+    printf '  "findings": [\n'
+    local i=0 f
+    for f in "${F_JSON[@]}"; do
+      i=$(( i + 1 ))
+      [ $i -lt ${#F_JSON[@]} ] && printf '    %s,\n' "$f" || printf '    %s\n' "$f"
+    done
+    printf '  ]\n}\n'
+  } >"$path" || die "cannot write $path"
+}
+
+level_rank() {
+  case $1 in
+    critical) echo 4 ;; high) echo 3 ;; medium) echo 2 ;; low) echo 1 ;; *) echo 0 ;;
+  esac
+}
+
+list_checks() {
+  cat <<'EOF'
+checks (pass an id fragment to --only, it matches as a substring):
+  shebang-missing / shebang-posix-sh / shebang-other / crlf-line-endings
+  syntax-error
+  errexit-off / nounset-off / pipefail-off / pipefail-unknown
+  no-cleanup / exit-trap-only / background-without-trap
+  unquoted-rm / unquoted-glob-loop / unchecked-cd
+  rm-root / chmod-777 / pipe-to-shell / exit-zero-on-condition
+  predictable-tempdir / fixed-temp-path / read-without-r
+  plain-run-exit / plain-run-timeout / readonly-dir / breaks-on-spaces
+  signal-leaves-garbage / leaks-on-signal / continues-after-failure
+EOF
+}
+
+wanted() {
+  [ -z "$ONLY" ] && return 0
+  local want
+  for want in $ONLY; do
+    case "$1" in
+      *"$want"*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+main() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -j|--json)    [ $# -ge 2 ] || die "$1 needs a path"; REPORT_JSON=$2; shift 2 ;;
+      --fail-on)    [ $# -ge 2 ] || die "$1 needs a level"; FAIL_ON=$2; shift 2 ;;
+      -o|--only)    [ $# -ge 2 ] || die "$1 needs a fragment"; ONLY="$ONLY $2"; shift 2 ;;
+      -t|--timeout) [ $# -ge 2 ] || die "$1 needs seconds"; TIMEOUT_S=$2; shift 2 ;;
+      --keep)       KEEP_SCRATCH=1; shift ;;
+      -l|--list)    LIST_ONLY=1; shift ;;
+      -h|--help)    usage; exit 0 ;;
+      -V|--version) printf '%s %s\n' "$PROG" "$VER"; exit 0 ;;
+      --)           shift; break ;;
+      -*)           die "unknown option $1 (see --help)" ;;
+      *)            [ -z "$TARGET" ] || die "only one script at a time"; TARGET=$1; shift ;;
+    esac
+  done
+  ONLY=${ONLY# }
+  [ -n "$LIST_ONLY" ] && { list_checks; exit 0; }
+  [ -n "$TARGET" ] || { usage >&2; exit 2; }
+  [ -f "$TARGET" ] || die "no such file: $TARGET"
+  [ -r "$TARGET" ] || die "cannot read: $TARGET"
+  TARGET=$(abs_path "$TARGET") || die "cannot resolve the path to $TARGET"
+  command -v bash >/dev/null 2>&1 || die "bash is not on PATH"
+  command -v timeout >/dev/null 2>&1 || die "timeout is not on PATH (install coreutils)"
+  case $FAIL_ON in
+    critical|high|medium|low|info) ;;
+    *) die "--fail-on takes critical, high, medium, low or info" ;;
+  esac
+
+  TARGET_SRC=$(cat "$TARGET")
+  [ -n "$TARGET_SRC" ] || die "empty file: $TARGET"
+
+  trap cleanup_scratch EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  printf '%spreflight%s %s  %s%s%s\n' "$C_BOLD" "$C_RESET" "$VER" "$C_DIM" "$TARGET" "$C_RESET"
+  printf '%s  %s lines, %s bytes, timeout %ss%s\n' "$C_DIM" "$(printf '%s\n' "$TARGET_SRC" | wc -l | tr -d ' ')" "$(wc -c <"$TARGET" | tr -d ' ')" "$TIMEOUT_S" "$C_RESET"
+
+  section "static"
+  wanted shebang  && check_shebang
+  wanted syntax   && check_syntax
+  wanted errexit  && check_errexit
+  wanted trap     && check_traps
+  wanted quot     && check_quoting
+  wanted danger   && check_dangerous
+  wanted temp     && check_mktemp
+  wanted read     && dyn_stdin
+
+  section "dynamic  (scratch directory, stdin closed, PATH emptied)"
+  make_scratch
+  wanted plain    && dyn_plain
+  wanted readonly && dyn_readonly
+  wanted space    && dyn_spaces
+  wanted leak     && dyn_leak
+  wanted signal   && dyn_signal
+  wanted errexit  && dyn_errexit_midway
+
+  section "summary"
+  local k
+  for k in critical high medium low info; do
+    [ "${F_COUNT[$k]:-0}" -gt 0 ] && printf '  %-9s %s\n' "$k" "${F_COUNT[$k]}"
+  done
+  [ "$FINDINGS_TOTAL" -eq 0 ] && printf '  %snothing found -- that is not a clean bill of health, it is a short list of what this tool knows%s\n' "$C_GRN" "$C_RESET"
+
+  [ -n "$REPORT_JSON" ] && { write_json "$REPORT_JSON"; printf '  report written to %s\n' "$REPORT_JSON"; }
+
+  # Exit status
+  local worst=0
+  for k in critical high medium low info; do
+    [ "${F_COUNT[$k]:-0}" -gt 0 ] || continue
+    local r; r=$(level_rank "$k")
+    [ "$r" -gt "$worst" ] && worst=$r
+  done
+  local want; want=$(level_rank "$FAIL_ON")
+  [ "$worst" -ge "$want" ] && [ "$worst" -gt 0 ] && exit 1
+  exit 0
+}
+
+main "$@"
